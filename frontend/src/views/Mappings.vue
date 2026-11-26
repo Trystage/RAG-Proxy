@@ -25,6 +25,13 @@
           <el-tag :type="row.rerank ? 'success' : 'info'" size="small">{{ row.rerank ? t('common.yes') : t('common.no') }}</el-tag>
         </template>
       </el-table-column>
+      <el-table-column :label="t('mappings.ragTool')" width="110">
+        <template #default="{ row }">
+          <el-tag :type="ragToolEnabled(row) ? 'success' : 'info'" size="small">
+            {{ ragToolEnabled(row) ? t('common.enabled') : t('common.disabled') }}
+          </el-tag>
+        </template>
+      </el-table-column>
       <el-table-column :label="t('common.actions')" width="160" fixed="right">
         <template #default="{ row }">
           <el-button size="small" @click="openEdit(row)">{{ t('common.edit') }}</el-button>
@@ -78,6 +85,12 @@
             <template v-else>{{ t('mappings.usingReranker', { names: rerankers.map(r => r.id).join(', ') }) }}</template>
           </span>
         </el-form-item>
+        <el-form-item :label="t('mappings.enableRagTool')">
+          <el-switch v-model="form.rag_tool.enabled" />
+        </el-form-item>
+        <el-form-item v-if="form.rag_tool.enabled" :label="t('mappings.ragToolRounds')">
+          <el-input-number v-model="form.rag_tool.max_rounds" :min="1" :max="8" />
+        </el-form-item>
       </el-form>
       <template #footer>
         <el-button @click="dlg = false">{{ t('common.cancel') }}</el-button>
@@ -102,7 +115,15 @@ const rerankers = ref([])
 const dlg = ref(false)
 const editing = ref(null)
 const saving = ref(false)
-const form = reactive({ name: '', kb: [], kb_merge: 'priority', upstream: '', inject_mode: 'system_prepend', rerank: false })
+const form = reactive({
+  name: '', kb: [], kb_merge: 'priority', upstream: '', inject_mode: 'system_prepend', rerank: false,
+  rag_tool: { enabled: false, max_rounds: 3 }
+})
+
+function ragToolEnabled(row) {
+  const value = row.rag_tool || row['rag-tool']
+  return value === true || !!(value && value.enabled)
+}
 
 async function load() {
   try {
@@ -134,7 +155,15 @@ function openEdit(row) {
     kb_merge: row ? row.kb_merge || row['kb-merge'] || 'priority' : 'priority',
     upstream: row ? row.upstream : '',
     inject_mode: row ? row.inject_mode || row['inject-mode'] || 'system_prepend' : 'system_prepend',
-    rerank: row ? !!row.rerank : false
+    rerank: row ? !!row.rerank : false,
+    rag_tool: (() => {
+      const value = row && (row.rag_tool || row['rag-tool'])
+      if (value === true) return { enabled: true, max_rounds: 3 }
+      return {
+        enabled: !!(value && value.enabled),
+        max_rounds: Number((value && value.max_rounds) || 3)
+      }
+    })()
   })
   dlg.value = true
 }

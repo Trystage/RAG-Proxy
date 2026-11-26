@@ -146,9 +146,14 @@ models:
     upstream: "local-qwen"
     inject_mode: "system_prepend" # system_prepend | system_append | new_message
     rerank: true
+    # 可选：仅此 channel 启用内部 rag_search tool loop
+    rag_tool:
+      enabled: true
+      name: "rag_search"
+      max_rounds: 3
 ```
 
-下游要 RAG 只需把请求里的 `model` 名换成对应名称，**不需要改代码、不需要加 header**。
+下游要 RAG 只需把请求里的 `model` 名换成对应名称，**不需要改代码、不需要加 header**。`rag_tool` 是按模型/channel 映射开启的，不是全局开关：模型先获得 `rag_search` 工具定义；当上游 LLM 主动发起该 tool call 时，Proxy 在内部执行检索并继续请求上游，最终只向下游返回最终 assistant 消息，不会泄露中间的 tool call、tool result 或检索上下文。
 
 ### 如何选择注入位置
 

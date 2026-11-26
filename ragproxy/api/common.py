@@ -1,6 +1,7 @@
 """开放接口公共流程：模型解析 → 检索 → 注入 → 转发。"""
 from __future__ import annotations
 
+import json
 import logging
 from dataclasses import dataclass, field
 from typing import Any
@@ -18,6 +19,61 @@ class ModelNotFoundError(RuntimeError):
 
 class FormatMismatchError(RuntimeError):
     pass
+
+
+RAG_TOOL_NAME = "rag-proxy-tool"
+RAG_TOOL_DESCRIPTION = "Search the configured knowledge base and return relevant reference passages."
+
+
+def rag_tool_config(mapping: dict[str, Any]) -> dict[str, Any]:
+    value = mapping.get("rag_tool") or mapping.get("rag-tool") or {}
+    if value is True:
+        return {"enabled": True}
+    return value if isinstance(value, dict) else {}
+
+
+def rag_tool_definition(mapping: dict[str, Any]) -> dict[str, Any] | None:
+    cfg = rag_tool_config(mapping)
+    if not cfg.get("enabled"):
+        return None
+    name = RAG_TOOL_NAME
+    description = str(cfg.get("description") or RAG_TOOL_DESCRIPTION)
+    return {
+        "type": "function",
+        "function": {
+            "name": name,
+            "description": description,
+            "parameters": {
+                "type": "object",
+                "properties": {
+                    "query": {"type": "string", "description": "The search query."},
+                    "top_k": {"type": "integer", "minimum": 1, "maximum": 20},
+                },
+                "required": ["query"],
+                "additionalProperties": False,
+            },
+        },
+    }
+
+
+def is_rag_tool_call(call: dict[str, Any], mapping: dict[str, Any]) -> bool:
+    definition = rag_tool_definition(mapping)
+    if not definition:
+        return False
+    expected = definition["function"]["name"]
+    return (call.get("function") or {}).get("name") == expected
+
+
+def parse_rag_tool_arguments(call: dict[str, Any]) -> tuple[str, int | None]:
+    raw = (call.get("function") or {}).get("arguments", {})
+    if isinstance(raw, str):
+        raw = json.loads(raw or "{}")
+    if not isinstance(raw, dict) or not isinstance(raw.get("query"), str) or not raw["query"].strip():
+        raise ValueError("rag_search tool arguments must include a non-empty query")
+    top_k = raw.get("top_k")
+    if top_k is not None:
+        top_k = max(1, min(20, int(top_k)))
+    return raw["query"].strip(), top_k
 
 
 @dataclass
@@ -63,6 +119,17 @@ async def run_pipeline(
 
     kb_names = orch.kb_names(mapping)
     if not kb_names:
+        return result
+
+    # Tool-call RAG is an opt-in per-channel mode. In this mode the model
+    # decides when to search; do not also inject the same knowledge into the
+    # initial prompt, otherwise every request pays for retrieval twice.
+    rag_tool = mapping.get("rag_tool") or mapping.get("rag-tool") or {}
+    if isinstance(rag_tool, bool):
+        rag_tool = {"enabled": rag_tool}
+    if isinstance(rag_tool, dict) and rag_tool.get("enabled"):
+        # Tool mode starts from the original conversation. Retrieval is done
+        # only after the upstream emits the channel's rag_search tool call.
         return result
 
     rag_cfg = state.config.get("rag", {}) or {}

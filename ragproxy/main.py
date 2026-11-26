@@ -105,14 +105,22 @@ def create_app(settings: AppSettings) -> FastAPI:
 
         @app.get("/", include_in_schema=False)
         async def index():
-            return FileResponse(STATIC_DIR / "index.html")
+            # The HTML contains Vite's hashed asset names; never let a browser
+            # or reverse proxy keep an old asset manifest after a rebuild.
+            return FileResponse(
+                STATIC_DIR / "index.html",
+                headers={"Cache-Control": "no-store, no-cache, must-revalidate"},
+            )
 
         @app.get("/{full_path:path}", include_in_schema=False)
         async def spa_fallback(full_path: str):
             candidate = (STATIC_DIR / full_path).resolve()
             if full_path and candidate.is_file() and str(candidate).startswith(str(STATIC_DIR.resolve())):
                 return FileResponse(candidate)
-            return FileResponse(STATIC_DIR / "index.html")
+            return FileResponse(
+                STATIC_DIR / "index.html",
+                headers={"Cache-Control": "no-store, no-cache, must-revalidate"},
+            )
 
     else:
 

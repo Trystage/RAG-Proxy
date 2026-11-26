@@ -6,6 +6,7 @@ import time
 from types import SimpleNamespace
 from typing import Any, AsyncIterator
 
+import httpx
 from fastapi import APIRouter, Request
 from fastapi.responses import JSONResponse, StreamingResponse
 from pydantic import BaseModel, Field
@@ -20,7 +21,11 @@ from .common import (
     query_preview,
     run_pipeline,
     should_log_response,
+    rag_tool_definition,
+    is_rag_tool_call,
+    parse_rag_tool_arguments,
 )
+from ..rag.inject import build_context_text
 
 router = APIRouter()
 
@@ -97,6 +102,7 @@ async def _process_chat(request: Request, body: ChatRequest) -> tuple[Any, dict[
         "extra": extra,
         "started": started,
         "mapping": result.mapping,
+        "state": state,
     }
     return result.messages, meta
 
@@ -108,6 +114,71 @@ def _payload_from_meta(meta: dict[str, Any], stream: bool) -> dict[str, Any]:
     if up_model:
         payload["model"] = up_model
     return payload
+
+
+def _channel_tool(meta: dict[str, Any]) -> dict[str, Any] | None:
+    return rag_tool_definition(meta["result"].mapping)
+
+
+async def _chat_with_rag_tool(meta: dict[str, Any], payload: dict[str, Any]) -> Any:
+    """在代理内部执行 RAG tool loop；仅把最终 assistant 响应交给下游。"""
+    tool = _channel_tool(meta)
+    if not tool:
+        return await meta["result"].provider.chat(payload)
+
+    messages = [dict(m) for m in payload.get("messages", [])]
+    tools = [t for t in (payload.get("tools") or []) if (t.get("function") or {}).get("name") != tool["function"]["name"]]
+    tools.append(tool)
+    working = dict(payload, messages=messages, tools=tools, stream=False)
+    tool_cfg = meta["result"].mapping.get("rag_tool") or meta["result"].mapping.get("rag-tool") or {}
+    if isinstance(tool_cfg, bool):
+        tool_cfg = {}
+    max_rounds = int(tool_cfg.get("max_rounds", 3)) if isinstance(tool_cfg, dict) else 3
+    max_rounds = max(1, min(max_rounds, 8))
+
+    for _ in range(max_rounds):
+        response = await meta["result"].provider.chat(working)
+        if response.status_code >= 400:
+            return response
+        try:
+            data = response.json()
+        except Exception:
+            return response
+        choice = (data.get("choices") or [{}])[0]
+        assistant = choice.get("message") or {}
+        calls = [c for c in (assistant.get("tool_calls") or []) if is_rag_tool_call(c, meta["result"].mapping)]
+        if not calls:
+            return response
+
+        # Keep the assistant tool call only inside this private upstream turn.
+        working["messages"].append(assistant)
+        for call in calls:
+            try:
+                query, top_k = parse_rag_tool_arguments(call)
+                mapping = dict(meta["result"].mapping)
+                if top_k is not None:
+                    mapping["top_k"] = top_k
+                chunks, stats = await meta["state"].orch.retrieve(query, mapping)
+                rag_cfg = meta["state"].config.get("rag", {}) or {}
+                _, context = build_context_text(chunks, "{context}", query, int(rag_cfg.get("max_context_tokens", 2000)))
+                content = context or "No relevant reference passages were found."
+            except Exception as exc:  # noqa: BLE001
+                content = f"RAG search failed: {exc}"
+            working["messages"].append({"role": "tool", "tool_call_id": call.get("id", ""), "content": content})
+
+    # Avoid leaking an unfinished internal tool call if the guard is reached.
+    try:
+        data = response.json()
+        for choice in data.get("choices", []) or []:
+            message = choice.get("message") or {}
+            message.pop("tool_calls", None)
+            if message.get("content") is None:
+                message["content"] = ""
+            choice["message"] = message
+            choice["finish_reason"] = "stop"
+        return httpx.Response(response.status_code, json=data, headers=response.headers)
+    except Exception:  # noqa: BLE001
+        return response
 
 
 async def _record(state, meta, status, stream: bool, response: str = "") -> None:
@@ -162,7 +233,8 @@ async def chat_completions(request: Request, body: ChatRequest):
 
     if not body.stream:
         try:
-            resp = await provider.chat(_payload_from_meta(meta, False))
+            base_payload = _payload_from_meta(meta, False)
+            resp = await _chat_with_rag_tool(meta, base_payload) if _channel_tool(meta) else await provider.chat(base_payload)
         except ProviderError as e:
             return _error(502, str(e), "upstream_error")
         status = resp.status_code
@@ -173,6 +245,22 @@ async def chat_completions(request: Request, body: ChatRequest):
         response = extract_openai_response(data) if log_resp else ""
         await _record(state, meta, status, False, response)
         return JSONResponse(status_code=status, content=data)
+
+    # Tool-loop 需要先完成内部多轮调用，再把最终结果作为一次 SSE 返回，
+    # 因为中间 tool_call/tool response 不应泄露给下游 Agent。
+    if _channel_tool(meta):
+        try:
+            resp = await _chat_with_rag_tool(meta, _payload_from_meta(meta, False))
+            data = resp.json()
+            text = extract_openai_response(data)
+            event = {"id": data.get("id", "chatcmpl-rag"), "object": "chat.completion.chunk", "created": int(time.time()), "model": data.get("model", body.model), "choices": [{"index": 0, "delta": {"role": "assistant", "content": text}, "finish_reason": "stop"}]}
+            await _record(state, meta, resp.status_code, True, text if log_resp else "")
+            async def tool_gen() -> AsyncIterator[bytes]:
+                yield ("data: " + json.dumps(event, ensure_ascii=False) + "\n\n").encode()
+                yield b"data: [DONE]\n\n"
+            return StreamingResponse(tool_gen(), media_type="text/event-stream", headers={"Cache-Control": "no-cache"})
+        except (ProviderError, ValueError) as e:
+            return _error(502, str(e), "upstream_error")
 
     # 流式：SSE 透传（可选累积响应用于日志）
     acc: list[str] = []

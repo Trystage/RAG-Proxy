@@ -68,6 +68,7 @@ vectorstore:
 # kb_merge: priority | concat | rrf
 # inject_mode: system_prepend | system_append | new_message
 # rerank: true 时启用重排序
+# rag_tool: 可选的按 channel 工具检索模式；仅该模型映射开启时生效
 models:
   - name: "deepseek"
     kb: ["default-kb"]
