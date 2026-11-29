@@ -95,7 +95,9 @@ rag:
   rerank_provider: "default-rerank"
 
 # ---------- 分块 ----------
-# strategy: token | paragraph | heading
+# strategy: token | paragraph | heading | heading_only
+# heading 保留完整祖先标题链，超长正文继续切分；heading_only 仅按标题切分，忽略长度/重叠。
+# 修改后需重建索引；纯标题模式的超长章节可能超过 embedding 输入限制。
 chunking:
   strategy: "token"
   chunk_size: 800

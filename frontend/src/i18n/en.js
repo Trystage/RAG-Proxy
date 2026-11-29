@@ -201,6 +201,12 @@ export default {
     title: 'API Key Management', enabled: 'Enable API key authentication', add: 'Create API Key', name: 'Name', namePlaceholder: 'e.g. Cursor, Claude Code', key: 'Key', preview: 'Key preview', expires: 'Expires', models: 'Allowed models', modelsPlaceholder: 'Select models; empty means unrestricted', modelsSelectPlaceholder: 'Select models, or allow all models', allModels: 'All models (*)', created: 'Created', never: 'Never', enabledTag: 'Enabled', disabledTag: 'Disabled', edit: 'Edit API Key', save: 'Save', createdMessage: 'API key created. Copy the full key now.', copy: 'Copy', copied: 'Copied', deleteConfirm: 'Delete API key "{name}"?', saved: 'Saved', deleted: 'Deleted', empty: 'No API keys', invalidExpiry: 'Invalid expiry time', fullKeyHint: 'The full key is shown only once after creation.'
   },
   settings: {
+    chunkStrategy: 'Chunking mode',
+    chunk_token: 'Token',
+    chunk_paragraph: 'Paragraph',
+    chunk_heading: 'Heading chain (split oversized sections)',
+    chunk_heading_only: 'Pure heading (no length-based splitting)',
+    chunkHint: 'Reindex knowledge bases after saving. Pure heading ignores chunk size and overlap; large sections may exceed embedding or context limits. The selection overrides the YAML strategy on save.',
     title: 'Config file (config.yaml)',
     save: 'Save and hot-reload',
     hint: 'Saving providers, mappings, or the inject template hot-reloads without a restart. An API key shown as **** is kept as-is.',

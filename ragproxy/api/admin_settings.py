@@ -35,7 +35,7 @@ async def get_settings_raw(request: Request):
             if isinstance(item, dict) and item.get("api_key"):
                 item["api_key"] = "****"
     text = yaml.safe_dump(raw, allow_unicode=True, sort_keys=False, default_flow_style=False)
-    return {"content": text}
+    return {"content": text, "chunk_strategy": (raw.get("chunking") or {}).get("strategy", "token")}
 
 
 def _restore_secrets(request: Request, state, old: dict, new: dict) -> None:
@@ -69,6 +69,7 @@ def _restore_secrets(request: Request, state, old: dict, new: dict) -> None:
 
 class SettingsBody(BaseModel):
     content: str
+    chunk_strategy: str | None = None
 
 
 @router.put("/admin/settings")
@@ -81,6 +82,13 @@ async def update_settings(request: Request, body: SettingsBody):
         raise HTTPException(status_code=400, detail=translate("yaml_invalid", locale_from_request(request), error=e))
     if not isinstance(parsed, dict):
         raise HTTPException(status_code=400, detail=translate("config_mapping", locale_from_request(request)))
+    if body.chunk_strategy is not None:
+        if body.chunk_strategy not in {"token", "paragraph", "heading", "heading_only"}:
+            raise HTTPException(status_code=400, detail="Invalid chunking strategy")
+        chunking = parsed.setdefault("chunking", {})
+        if not isinstance(chunking, dict):
+            raise HTTPException(status_code=400, detail="chunking must be a mapping")
+        chunking["strategy"] = body.chunk_strategy
     _restore_secrets(request, state, state.config.raw(), parsed)
     try:
         state.config.update_yaml(yaml.safe_dump(parsed, allow_unicode=True, sort_keys=False, default_flow_style=False))

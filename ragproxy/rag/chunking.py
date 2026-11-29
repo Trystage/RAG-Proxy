@@ -1,4 +1,4 @@
-"""分块策略：token（默认）/ 段落 / 标题层级。"""
+"""分块策略：token（默认）/ 段落 / 标题层级 / 纯标题。"""
 from __future__ import annotations
 
 import re
@@ -66,38 +66,67 @@ def chunk_by_paragraph(text: str, chunk_size: int, overlap: int) -> list[str]:
     return final
 
 
-_HEADING_RE = re.compile(r"^(#{1,6})\s+(.+)$", re.MULTILINE)
+_HEADING_RE = re.compile(r"^ {0,3}(#{1,6})[ \t]+(.+?)[ \t]*$")
 
 
-def chunk_by_heading(text: str, chunk_size: int, overlap: int) -> list[str]:
-    """按 Markdown 标题层级分块：一级标题为分块边界，块内超长再按 token 切。"""
-    matches = list(_HEADING_RE.finditer(text))
-    if not matches:
-        return chunk_by_token(text, chunk_size, overlap)
-    chunks: list[str] = []
-    for i, m in enumerate(matches):
-        start = m.start()
-        end = matches[i + 1].start() if i + 1 < len(matches) else len(text)
-        piece = text[start:end].strip()
-        if not piece:
+def _heading_sections(text: str) -> list[tuple[str, str]]:
+    """Return (ancestor heading chain, own body); ignore headings in fences.
+
+    Empty parents contribute their title to descendants, not standalone chunks.
+    Preamble and empty leaf sections are preserved.
+    """
+    sections: list[tuple[str, str]] = []
+    stack: list[tuple[int, str]] = []
+    body: list[str] = []
+    fence_char = ""
+    fence_len = 0
+    pending_leaf = False
+    for line in text.splitlines():
+        fence = re.match(r"^ {0,3}(`{3,}|~{3,})(.*)$", line)
+        if fence_char:
+            body.append(line)
+            if fence and fence[1][0] == fence_char and len(fence[1]) >= fence_len and not fence[2].strip():
+                fence_char = ""
             continue
-        if estimate_tokens(piece) > chunk_size:
-            # 二级标题继续细分
-            sub = re.split(r"(?m)^(##\s+.+)$", piece)
-            buf = ""
-            for s in sub:
-                if not s.strip():
-                    continue
-                if estimate_tokens(buf) + estimate_tokens(s) <= chunk_size:
-                    buf = buf + "\n" + s if buf else s
-                else:
-                    if buf.strip():
-                        chunks.append(buf.strip())
-                    buf = s
-            if buf.strip():
-                chunks.append(buf.strip())
-        else:
-            chunks.append(piece)
+        if fence:
+            fence_char, fence_len = fence[1][0], len(fence[1])
+            body.append(line)
+            continue
+        heading = _HEADING_RE.match(line)
+        if not heading:
+            body.append(line)
+            continue
+        level = len(heading[1])
+        prefix = "\n".join(title for _, title in stack)
+        content = "\n".join(body).strip()
+        if content or (pending_leaf and stack and level <= stack[-1][0]):
+            sections.append((prefix, content))
+        body = []
+        while stack and stack[-1][0] >= level:
+            stack.pop()
+        stack.append((level, line.strip()))
+        pending_leaf = True
+    prefix = "\n".join(title for _, title in stack)
+    content = "\n".join(body).strip()
+    if content or pending_leaf:
+        sections.append((prefix, content))
+    return sections
+
+
+def chunk_by_heading(text: str, chunk_size: int, overlap: int, *, pure: bool = False) -> list[str]:
+    """Preserve ancestor titles on every chunk; pure mode never splits a body.
+
+    In bounded mode, heading chains are mandatory context and may alone exceed
+    chunk_size; reserve at least one body token to guarantee forward progress.
+    """
+    chunks: list[str] = []
+    for prefix, body in _heading_sections(text):
+        budget = max(1, (chunk_size if chunk_size > 0 else 800) - estimate_tokens(prefix + "\n\n"))
+        pieces = [body] if pure or not body else chunk_by_token(body, budget, overlap)
+        for piece in pieces:
+            chunk = (prefix + "\n\n" + piece).strip()
+            if chunk:
+                chunks.append(chunk)
     return chunks
 
 
@@ -107,4 +136,6 @@ def chunk_text(text: str, strategy: str, chunk_size: int, overlap: int) -> list[
         return chunk_by_paragraph(text, chunk_size, overlap)
     if strategy == "heading":
         return chunk_by_heading(text, chunk_size, overlap)
+    if strategy == "heading_only":
+        return chunk_by_heading(text, chunk_size, overlap, pure=True)
     return chunk_by_token(text, chunk_size, overlap)

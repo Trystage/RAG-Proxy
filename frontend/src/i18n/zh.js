@@ -201,6 +201,12 @@ export default {
     title: 'API Keys 管理', enabled: '启用 API Key 校验', add: '新建 API Key', name: '名称', namePlaceholder: '例如 Cursor、Claude Code', key: 'Key', preview: 'Key 预览', expires: '失效时间', models: '允许的模型', modelsPlaceholder: '选择模型，留空表示不限制', modelsSelectPlaceholder: '选择模型，或选择允许所有模型', allModels: '所有模型 (*)', created: '创建时间', never: '永不过期', enabledTag: '启用', disabledTag: '禁用', edit: '编辑 API Key', save: '保存', createdMessage: 'API Key 已创建，请立即复制完整 Key', copy: '复制', copied: '已复制', deleteConfirm: '确认删除 API Key「{name}」？', saved: '已保存', deleted: '已删除', empty: '暂无 API Key', invalidExpiry: '失效时间格式无效', fullKeyHint: '完整 Key 只在创建成功时显示一次。'
   },
   settings: {
+    chunkStrategy: '分块模式',
+    chunk_token: 'Token 分块',
+    chunk_paragraph: '段落分块',
+    chunk_heading: '标题分块（保留标题链，超长再拆分）',
+    chunk_heading_only: '纯标题切块（保留标题链，不按长度拆分）',
+    chunkHint: '保存后需重建知识库索引。纯标题切块忽略分块长度和重叠，超长章节可能超过 Embedding 或检索上下文限制。策略选择将在保存时覆盖下方 YAML 的 strategy。',
     title: '配置文件（config.yaml）',
     save: '保存并热重载',
     hint: '修改 Provider、模型映射、注入模板等业务配置后保存即热重载，无需重启容器。API Key 显示为 **** 时保存将保留原值。',
