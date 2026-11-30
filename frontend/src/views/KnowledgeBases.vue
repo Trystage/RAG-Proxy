@@ -37,6 +37,7 @@
                   <el-option :label="t('kb.globalDefault')" value="" />
                   <el-option v-for="p in embedProviders" :key="p" :label="p" :value="p" />
                 </el-select>
+                <el-button size="small" @click="editChunking">{{ t('kb.chunkSettings') }}</el-button>
                 <el-button size="small" @click="testOpen">{{ t('kb.retrievalTest') }}</el-button>
                 <el-button size="small" @click="reindex">{{ t('kb.reindex') }}</el-button>
               </div>
@@ -97,9 +98,36 @@
           <el-option v-for="p in embedProviders" :key="p" :label="p" :value="p" />
         </el-select>
       </div>
+      <el-form label-position="top" style="margin-top: 16px">
+        <el-form-item :label="t('settings.chunkStrategy')">
+          <el-select v-model="newChunking.strategy" style="width: 100%">
+            <el-option v-for="value in chunkStrategies" :key="value" :value="value" :label="t(`settings.chunk_${value}`)" />
+          </el-select>
+        </el-form-item>
+        <el-form-item :label="t('kb.chunkSize')"><el-input-number v-model="newChunking.chunk_size" :min="1" :precision="0" :disabled="newChunking.strategy === 'heading_only'" /></el-form-item>
+        <el-form-item :label="t('kb.chunkOverlap')"><el-input-number v-model="newChunking.chunk_overlap" :min="0" :max="Math.max(0, newChunking.chunk_size - 1)" :precision="0" :disabled="newChunking.strategy === 'heading_only'" /></el-form-item>
+      </el-form>
+      <el-alert :title="t('kb.chunkHint')" type="info" :closable="false" />
       <template #footer>
         <el-button @click="createDlg = false">{{ t('common.cancel') }}</el-button>
         <el-button type="primary" @click="doCreateKb">{{ t('common.create') }}</el-button>
+      </template>
+    </el-dialog>
+
+    <el-dialog v-model="chunkSettingsDlg" :title="t('kb.chunkSettingsTitle', { name: editingKb })" width="min(520px, 95vw)" :close-on-click-modal="false">
+      <el-form label-position="top" :disabled="savingChunking">
+        <el-form-item :label="t('settings.chunkStrategy')">
+          <el-select v-model="chunkForm.strategy" style="width: 100%">
+            <el-option v-for="value in chunkStrategies" :key="value" :value="value" :label="t(`settings.chunk_${value}`)" />
+          </el-select>
+        </el-form-item>
+        <el-form-item :label="t('kb.chunkSize')"><el-input-number v-model="chunkForm.chunk_size" :min="1" :precision="0" :disabled="chunkForm.strategy === 'heading_only'" /></el-form-item>
+        <el-form-item :label="t('kb.chunkOverlap')"><el-input-number v-model="chunkForm.chunk_overlap" :min="0" :max="Math.max(0, chunkForm.chunk_size - 1)" :precision="0" :disabled="chunkForm.strategy === 'heading_only'" /></el-form-item>
+      </el-form>
+      <el-alert :title="t('kb.chunkHint')" type="warning" :closable="false" />
+      <template #footer>
+        <el-button :disabled="savingChunking" @click="chunkSettingsDlg = false">{{ t('common.cancel') }}</el-button>
+        <el-button type="primary" :loading="savingChunking" @click="saveChunking">{{ t('common.save') }}</el-button>
       </template>
     </el-dialog>
 
@@ -161,6 +189,13 @@ let pollTimer = null
 const createDlg = ref(false)
 const newKbName = ref('')
 const newKbProvider = ref('')
+const chunkStrategies = ['token', 'paragraph', 'heading', 'heading_only']
+const defaultChunking = () => ({ strategy: 'token', chunk_size: 800, chunk_overlap: 100 })
+const newChunking = ref(defaultChunking())
+const chunkForm = ref(defaultChunking())
+const chunkSettingsDlg = ref(false)
+const savingChunking = ref(false)
+const editingKb = ref('')
 const embedProviders = ref([])
 const kbProviderSel = ref('')
 const chunkDlg = ref(false)
@@ -225,11 +260,37 @@ async function selectKb(name) {
   } catch (e) { ElMessage.error(errMsg(e)) }
 }
 
-function createKb() { createDlg.value = true; newKbName.value = ''; newKbProvider.value = '' }
-async function doCreateKb() {
-  if (!newKbName.value) return
+function createKb() { createDlg.value = true; newKbName.value = ''; newKbProvider.value = ''; newChunking.value = defaultChunking() }
+function validChunking(value) {
+  if (!chunkStrategies.includes(value.strategy) || !Number.isInteger(value.chunk_size) || value.chunk_size < 1 || !Number.isInteger(value.chunk_overlap) || value.chunk_overlap < 0 || value.chunk_overlap >= value.chunk_size) {
+    ElMessage.warning(t('kb.invalidChunking'))
+    return false
+  }
+  return true
+}
+function editChunking() {
+  const kb = kbs.value.find(k => k.name === currentKb.value)
+  if (!kb) return
+  editingKb.value = kb.name
+  chunkForm.value = { ...defaultChunking(), ...kb.chunking }
+  chunkSettingsDlg.value = true
+}
+async function saveChunking() {
+  if (!validChunking(chunkForm.value)) return
+  const name = editingKb.value
+  savingChunking.value = true
   try {
-    const payload = { name: newKbName.value }
+    const { data } = await http.put(`/admin/kbs/${encodeURIComponent(name)}/chunking`, { ...chunkForm.value })
+    chunkSettingsDlg.value = false
+    await loadKbs()
+    if (data.need_reindex) ElMessage.warning(t('kb.chunkSavedReindex'))
+    else ElMessage.success(t('kb.updated'))
+  } catch (e) { ElMessage.error(errMsg(e)) } finally { savingChunking.value = false }
+}
+async function doCreateKb() {
+  if (!newKbName.value || !validChunking(newChunking.value)) return
+  try {
+    const payload = { name: newKbName.value, chunking: { ...newChunking.value } }
     if (newKbProvider.value) payload.embed_provider = newKbProvider.value
     await http.post('/admin/kbs', payload)
     ElMessage.success(t('kb.created'))

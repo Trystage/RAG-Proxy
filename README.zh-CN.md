@@ -238,7 +238,7 @@ curl http://127.0.0.1:8100/v1/chat/completions \
 | 知识库 | 创建、拖拽上传（多文件/文件夹/压缩包自动解压）、分块预览、重建索引、删除、检索测试 |
 | 模型映射 | model 名 → 知识库 + upstream 的 CRUD |
 | 请求日志 | 按时间/模型/知识库筛选，查看 query 预览与命中 doc |
-| 设置 | 编辑 config.yaml，保存即热重载 |
+| 设置 | GUI 编辑检索、注入模板、上传、并发、安全与日志配置；保留 Edit raw config（原始 YAML 编辑），保存即热重载 |
 
 ---
 
@@ -248,7 +248,8 @@ curl http://127.0.0.1:8100/v1/chat/completions \
 - **限制**：单文件上限、单次批量数量/大小均可配置，默认 100 MB / 500 个 / 2 GB
 - **压缩包**：`zip` / `tar.gz` 自动解压后批量入库
 - **手动写入**：直接写入 `<DATA_DIR>/documents/<kb_name>/` 后点"重建索引"
-- **分块策略**：`token`（默认）/ `paragraph` / `heading`，chunk_size / chunk_overlap 可调
+- **分块策略**：每个知识库独立设置 `token`（默认）/ `paragraph` / `heading` / `heading_only`，以及 `chunk_size` / `chunk_overlap`。新建默认 token / 800 / 100；纯标题模式保留完整章节，忽略长度与重叠，可能超过 Embedding 输入限制。
+- **旧配置迁移**：旧的全局 `chunking` 自动合并进各知识库的 `knowledge_bases[].chunking`（库内已有值优先），随后移除全局项；迁移前保留原始配置备份 `config.yaml.pre-kb-chunking.bak`。迁移不改变已索引数据；修改分块参数后需手动重建相关知识库索引。
 
 ---
 

@@ -37,6 +37,13 @@ def create_app(settings: AppSettings) -> FastAPI:
     async def lifespan(app: FastAPI):
         setup_logging(settings.data_dir, settings.log_level)
         state = AppState(settings)
+        # Include collections without local document manifests in the one-time migration.
+        if state.vs:
+            try:
+                existing_kbs = await state.vs.list_kbs()
+                state.config.register_existing_kbs([item["name"] for item in existing_kbs])
+            except Exception:
+                log.exception("Could not discover vectorstore knowledge bases for chunking migration; retry from knowledge base list")
         app.state.app = state
         # 首次启动输出面板登录密钥（环境变量未设置时自动生成并落盘）
         log.info(

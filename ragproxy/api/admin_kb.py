@@ -2,18 +2,20 @@
 from __future__ import annotations
 
 import asyncio
+import copy
 import logging
 import re
 import shutil
 import time
 import uuid
 from pathlib import Path
-from typing import Any
+from typing import Any, Literal
 
 from fastapi import APIRouter, HTTPException, Request, UploadFile, File, Form
 from fastapi.responses import JSONResponse
-from pydantic import BaseModel
+from pydantic import BaseModel, ConfigDict, Field, model_validator
 
+from ..config import DEFAULT_CHUNKING, kb_chunking
 from ..utils.archive import ArchiveError, archive_is_supported, extract_archive
 from ..i18n import locale_from_request, translate
 from .admin_common import get_state, require_admin, write_config
@@ -40,13 +42,18 @@ def _kb_provider_cfg(state, name: str) -> str | None:
 
 
 def _set_kb_provider_cfg(request: Request, state, name: str, provider_id: str | None) -> None:
-    cfg = state.config.raw()
-    kbs = cfg.get("knowledge_bases", []) or []
-    kbs = [k for k in kbs if not (isinstance(k, dict) and k.get("name") == name)]
-    if provider_id:
-        kbs.append({"name": name, "embed_provider": provider_id})
-    cfg["knowledge_bases"] = kbs
-    write_config(request, state, cfg)  # 写回 + 热重载
+    _set_kb_fields(request, state, name, {"embed_provider": provider_id})
+
+
+def _set_kb_fields(request: Request, state, name: str, fields: dict) -> None:
+    cfg = copy.deepcopy(state.config.raw())
+    kbs = cfg.setdefault("knowledge_bases", [])
+    item = next((k for k in kbs if isinstance(k, dict) and k.get("name") == name), None)
+    if item is None:
+        item = {"name": name, "chunking": dict(DEFAULT_CHUNKING)}
+        kbs.append(item)
+    item.update(fields)
+    write_config(request, state, cfg)
 
 
 def _check_ext(ext: str, allowed: list[str]) -> bool:
@@ -65,16 +72,36 @@ async def list_kbs(request: Request):
         if name not in by_name:
             by_name[name] = {"name": name, "documents": 0, "chunks": 0, "created_at": ""}
         by_name[name]["documents"] = by_name[name].get("documents", 0) + 1
-    # 知识库级 Embedding Provider（未指定则为全局默认）
+    state.config.register_existing_kbs(by_name)
+    cfg = state.config.raw()
+    # Include empty/config-only KBs (including model mappings and document directories).
+    for rec in cfg.get("knowledge_bases", []) or []:
+        if isinstance(rec, dict) and rec.get("name"):
+            by_name.setdefault(rec["name"], {"name": rec["name"], "documents": 0, "chunks": 0, "created_at": ""})
     for item in by_name.values():
         item["embed_provider"] = _kb_provider_cfg(state, item.get("name", ""))
+        item["chunking"] = kb_chunking(cfg, item["name"])
     out = sorted(by_name.values(), key=lambda x: x.get("name", ""))
     return {"items": out}
+
+
+class ChunkingBody(BaseModel):
+    model_config = ConfigDict(extra="forbid")
+    strategy: Literal["token", "paragraph", "heading", "heading_only"] = "token"
+    chunk_size: int = Field(default=800, gt=0, strict=True)
+    chunk_overlap: int = Field(default=100, ge=0, strict=True)
+
+    @model_validator(mode="after")
+    def valid_overlap(self):
+        if self.chunk_overlap >= self.chunk_size:
+            raise ValueError("chunk_overlap must be less than chunk_size")
+        return self
 
 
 class CreateKbBody(BaseModel):
     name: str
     embed_provider: str | None = None
+    chunking: ChunkingBody = Field(default_factory=ChunkingBody)
 
 
 @router.post("/admin/kbs")
@@ -82,13 +109,31 @@ async def create_kb(request: Request, body: CreateKbBody):
     require_admin(request)
     state = get_state(request)
     name = _check_kb_name(body.name, locale_from_request(request))
+    if body.embed_provider and body.embed_provider not in state.embeds:
+        raise HTTPException(status_code=400, detail=translate("embedding_not_found", locale_from_request(request), provider=body.embed_provider))
+    await list_kbs(request)  # Do not overwrite settings of a previously undiscovered remote KB.
+    if any(k.get("name") == name for k in state.config.raw().get("knowledge_bases", []) if isinstance(k, dict)):
+        raise HTTPException(status_code=409, detail="Knowledge base already exists")
     await state.vs.create_kb(name)
     state.ingest.kb_doc_dir(name)
-    if body.embed_provider:
-        if body.embed_provider not in state.embeds:
-            raise HTTPException(status_code=400, detail=translate("embedding_not_found", locale_from_request(request), provider=body.embed_provider))
-        _set_kb_provider_cfg(request, state, name, body.embed_provider)
-    return {"ok": True, "name": name}
+    _set_kb_fields(request, state, name, {"embed_provider": body.embed_provider, "chunking": body.chunking.model_dump()})
+    return {"ok": True, "name": name, "chunking": body.chunking.model_dump()}
+
+
+@router.put("/admin/kbs/{name}/chunking")
+async def set_kb_chunking(request: Request, name: str, body: ChunkingBody):
+    """Update future ingestion only; existing chunks require explicit manual reindex."""
+    require_admin(request)
+    state = get_state(request)
+    name = _check_kb_name(name, locale_from_request(request))
+    await list_kbs(request)  # Discover vector-only KBs before checking existence.
+    cfg = state.config.raw()
+    if not any(isinstance(k, dict) and k.get("name") == name for k in cfg.get("knowledge_bases", [])):
+        raise HTTPException(status_code=404, detail="Knowledge base not found")
+    chunking = body.model_dump()
+    changed = kb_chunking(cfg, name) != chunking
+    _set_kb_fields(request, state, name, {"chunking": chunking})
+    return {"ok": True, "name": name, "chunking": chunking, "need_reindex": changed}
 
 
 class SetKbProviderBody(BaseModel):
@@ -139,7 +184,9 @@ async def delete_kb(request: Request, name: str):
     doc_dir = state.ingest.kb_doc_dir(name)
     if doc_dir.exists():
         shutil.rmtree(doc_dir, ignore_errors=True)
-    _set_kb_provider_cfg(request, state, name, None)  # 移除 knowledge_bases 配置条目
+    cfg = copy.deepcopy(state.config.raw())
+    cfg["knowledge_bases"] = [k for k in cfg.get("knowledge_bases", []) if not (isinstance(k, dict) and k.get("name") == name)]
+    write_config(request, state, cfg)
     return {"ok": True}
 
 
@@ -320,6 +367,10 @@ async def upload_files(
     require_admin(request)
     state = get_state(request)
     name = _check_kb_name(name)
+    # Upload can implicitly create a KB; persist the same explicit new-KB defaults.
+    existing = await list_kbs(request)
+    if not any(item.get("name") == name for item in existing["items"]):
+        _set_kb_fields(request, state, name, {"chunking": dict(DEFAULT_CHUNKING)})
     await state.vs.create_kb(name)  # 确保知识库存在
 
     # 上传并发限制：保护文件保存阶段，防止并发大文件上传打满资源

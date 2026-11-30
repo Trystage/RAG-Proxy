@@ -94,14 +94,12 @@ rag:
   embed_provider: "default-embed"
   rerank_provider: "default-rerank"
 
-# ---------- 分块 ----------
+# ---------- 知识库级分块 ----------
+# 每个知识库显式保存 chunking，新建默认 token / 800 / 100；不再使用全局分块配置。
 # strategy: token | paragraph | heading | heading_only
-# heading 保留完整祖先标题链，超长正文继续切分；heading_only 仅按标题切分，忽略长度/重叠。
-# 修改后需重建索引；纯标题模式的超长章节可能超过 embedding 输入限制。
-chunking:
-  strategy: "token"
-  chunk_size: 800
-  chunk_overlap: 100
+# heading_only 仅按标题切分，忽略长度/重叠，超长章节可能超过 embedding 输入限制。
+# 修改只影响后续索引；已有文档需手动重建索引。
+knowledge_bases: []
 
 # ---------- 上传限制 ----------
 upload:

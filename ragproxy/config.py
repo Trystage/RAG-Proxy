@@ -30,6 +30,31 @@ DEFAULT_PORT = 8100
 DEFAULT_HOST = "0.0.0.0"
 DEFAULT_LOG_LEVEL = "INFO"
 
+DEFAULT_CHUNKING = {"strategy": "token", "chunk_size": 800, "chunk_overlap": 100}
+CHUNKING_STRATEGIES = frozenset(("token", "paragraph", "heading", "heading_only"))
+
+
+def validate_chunking(value: dict) -> dict:
+    """Validate persisted/API chunking without silently coercing booleans or floats."""
+    if not isinstance(value, dict):
+        raise ValueError("chunking must be a mapping")
+    out = {**DEFAULT_CHUNKING, **value}
+    if not isinstance(out["strategy"], str) or out["strategy"] not in CHUNKING_STRATEGIES:
+        raise ValueError("Invalid chunking strategy")
+    size, overlap = out["chunk_size"], out["chunk_overlap"]
+    if type(size) is not int or size <= 0:
+        raise ValueError("chunk_size must be a positive integer")
+    if type(overlap) is not int or not 0 <= overlap < size:
+        raise ValueError("chunk_overlap must be an integer >= 0 and < chunk_size")
+    return out
+
+
+def kb_chunking(config: dict, name: str) -> dict:
+    for item in config.get("knowledge_bases", []) or []:
+        if isinstance(item, dict) and item.get("name") == name:
+            return validate_chunking(item.get("chunking", {}))
+    return dict(DEFAULT_CHUNKING)
+
 DEFAULTS_DIR = Path(__file__).resolve().parent / "defaults"
 DEFAULT_CONFIG_NAME = "config.yaml"
 SECRET_KEY_FILENAME = "secret_key.yaml"
@@ -136,6 +161,74 @@ class ConfigManager:
 
         logging.getLogger("ragproxy.config").info(msg)
 
+    def _migration_backup(self) -> Path:
+        return self.settings.config_path.with_name(self.settings.config_path.name + ".pre-kb-chunking.bak")
+
+    def _legacy_chunking(self) -> dict:
+        backup = self._migration_backup()
+        if backup.exists():
+            old = yaml.safe_load(backup.read_text(encoding="utf-8")) or {}
+            if isinstance(old, dict) and isinstance(old.get("chunking"), dict):
+                return validate_chunking(old["chunking"])
+        return dict(DEFAULT_CHUNKING)
+
+    def _normalize_kbs(self, data: dict, names=(), legacy: dict | None = None) -> bool:
+        """Migrate known KBs; the backup retains legacy values for remote-only discovery."""
+        before = copy.deepcopy(data)
+        old = data.pop("chunking", None)
+        inherited = validate_chunking(old) if isinstance(old, dict) else (legacy or dict(DEFAULT_CHUNKING))
+        known = {n for n in names if isinstance(n, str) and n}
+        # Mappings describe retrieval targets, not lifecycle ownership. Discover them
+        # only during the legacy migration so deleting a mapped KB stays deleted.
+        if isinstance(old, dict):
+            for model in data.get("models", []) or []:
+                if isinstance(model, dict):
+                    mapped = model.get("kb", [])
+                    known.update(n for n in ([mapped] if isinstance(mapped, str) else mapped or []) if isinstance(n, str) and n)
+        doc_root = self.settings.data_dir / "documents"
+        if doc_root.exists():
+            known.update(p.name for p in doc_root.iterdir() if p.is_dir())
+        # SimpleVectorStore owns named directories with kb.json metadata. Chroma's
+        # UUID segment directories (or other unrelated folders) are not KB names.
+        vector_root = self.settings.data_dir / "vectordb"
+        if vector_root.exists():
+            known.update(p.name for p in vector_root.iterdir() if p.is_dir() and (p / "kb.json").is_file())
+        kbs = data.setdefault("knowledge_bases", [])
+        if not isinstance(kbs, list):
+            raise ValueError("knowledge_bases must be a list")
+        existing_names = set()
+        for item in kbs:
+            if not isinstance(item, dict) or not item.get("name"):
+                continue
+            existing_names.add(item["name"])
+            override = item.get("chunking", {})
+            if not isinstance(override, dict):
+                raise ValueError("chunking must be a mapping")
+            item["chunking"] = validate_chunking({**inherited, **override})
+        for name in sorted(known - existing_names):
+            kbs.append({"name": name, "chunking": dict(inherited)})
+        data.pop("_mtime", None)
+        return data != before
+
+    def _write_atomic(self, data: dict) -> None:
+        tmp = self.settings.config_path.with_suffix(".yaml.tmp")
+        try:
+            with open(tmp, "w", encoding="utf-8") as f:
+                yaml.safe_dump(data, f, allow_unicode=True, sort_keys=False, default_flow_style=False)
+            tmp.replace(self.settings.config_path)
+        finally:
+            tmp.unlink(missing_ok=True)
+
+    def register_existing_kbs(self, names) -> None:
+        """Called after vector-store discovery, including Chroma-only KBs. Never reindexes."""
+        with self._lock:
+            self.load()
+            data = copy.deepcopy(self._config)
+            data.pop("_mtime", None)
+            if self._normalize_kbs(data, names, self._legacy_chunking()):
+                self._write_atomic(data)
+                self.load(force=True)
+
     # ---------- 加载 / 重载 ----------
     def load(self, force: bool = False) -> dict:
         with self._lock:
@@ -154,7 +247,7 @@ class ConfigManager:
             self._last_check = now
             if mtime != self._mtime or force or not self._config:
                 self._config = self._read_config()
-                self._mtime = mtime
+                self._mtime = self.settings.config_path.stat().st_mtime
             return self._config
 
     def _read_config(self) -> dict:
@@ -168,6 +261,11 @@ class ConfigManager:
         # 与默认配置合并，保证新增字段有默认值
         with open(DEFAULTS_DIR / DEFAULT_CONFIG_NAME, "r", encoding="utf-8") as f:
             defaults = yaml.safe_load(f) or {}
+        # Back up the original bytes before the first persistent migration.
+        if "chunking" in data and not self._migration_backup().exists():
+            shutil.copyfile(path, self._migration_backup())
+        if self._normalize_kbs(data):
+            self._write_atomic(data)
         merged = _deep_merge(defaults, data)
         merged["_mtime"] = time.time()
         return merged
@@ -194,24 +292,14 @@ class ConfigManager:
         if not isinstance(parsed, dict):
             raise ValueError("配置文件必须是 YAML 映射（顶层键值对）")
 
-        with open(DEFAULTS_DIR / DEFAULT_CONFIG_NAME, "r", encoding="utf-8") as f:
-            defaults = yaml.safe_load(f) or {}
-        existing = {}
-        if self.settings.config_path.exists():
-            with open(self.settings.config_path, "r", encoding="utf-8") as f:
-                existing = yaml.safe_load(f) or {}
-        if not isinstance(existing, dict):
-            existing = {}
-        merged = _deep_merge(defaults, existing)
-        merged = _deep_merge(merged, parsed)
-
-        tmp = self.settings.config_path.with_suffix(".yaml.tmp")
-        with open(tmp, "w", encoding="utf-8") as f:
-            yaml.safe_dump(
-                merged, f, allow_unicode=True, sort_keys=False, default_flow_style=False
-            )
-        tmp.replace(self.settings.config_path)
-        self.load(force=True)
+        with self._lock:
+            # Load/migrate disk first; all writers share the same lock and normalization.
+            existing = copy.deepcopy(self.load())
+            existing.pop("_mtime", None)
+            merged = _deep_merge(existing, parsed)
+            self._normalize_kbs(merged)
+            self._write_atomic(merged)
+            self.load(force=True)
 
     # ---------- 敏感信息脱敏 ----------
     def sanitized(self) -> dict:

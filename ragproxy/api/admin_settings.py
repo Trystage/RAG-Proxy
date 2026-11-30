@@ -5,7 +5,8 @@ import copy
 
 import yaml
 from fastapi import APIRouter, HTTPException, Request
-from pydantic import BaseModel
+from pydantic import BaseModel, ConfigDict, Field, StrictBool, StrictInt, StrictStr
+from typing import Literal
 
 from .admin_common import get_state, require_admin
 from ..config import is_masked
@@ -35,7 +36,7 @@ async def get_settings_raw(request: Request):
             if isinstance(item, dict) and item.get("api_key"):
                 item["api_key"] = "****"
     text = yaml.safe_dump(raw, allow_unicode=True, sort_keys=False, default_flow_style=False)
-    return {"content": text, "chunk_strategy": (raw.get("chunking") or {}).get("strategy", "token")}
+    return {"content": text}
 
 
 def _restore_secrets(request: Request, state, old: dict, new: dict) -> None:
@@ -67,9 +68,103 @@ def _restore_secrets(request: Request, state, old: dict, new: dict) -> None:
                     )
 
 
+class GuiSection(BaseModel):
+    model_config = ConfigDict(extra="forbid")
+
+
+class RagSettings(GuiSection):
+    inject_template: StrictStr | None = None
+    max_context_tokens: StrictInt | None = Field(default=None, ge=1)
+    top_k: StrictInt | None = Field(default=None, ge=1)
+    score_threshold: float | None = Field(default=None, ge=0, le=1, allow_inf_nan=False)
+    rerank_top_k: StrictInt | None = Field(default=None, ge=1)
+    query_source: Literal["last_user", "last_message", "all_user"] | None = None
+    embed_provider: StrictStr | None = None
+    rerank_provider: StrictStr | None = None
+
+
+class UploadSettings(GuiSection):
+    max_file_size_mb: StrictInt | None = Field(default=None, ge=1)
+    max_files_per_batch: StrictInt | None = Field(default=None, ge=1)
+    max_batch_size_mb: StrictInt | None = Field(default=None, ge=1)
+    max_extract_size_mb: StrictInt | None = Field(default=None, ge=1)
+    max_embed_concurrency: StrictInt | None = Field(default=None, ge=1)
+    max_upload_concurrency: StrictInt | None = Field(default=None, ge=1)
+    allowed_extensions: list[StrictStr] | None = None
+    archive_extensions: list[StrictStr] | None = None
+
+
+class SecuritySettings(GuiSection):
+    session_ttl_hours: StrictInt | None = Field(default=None, ge=1)
+    log_query: StrictBool | None = None
+    log_response: StrictBool | None = None
+
+
+class LoggingSettings(GuiSection):
+    request_log_db: StrictStr | None = Field(default=None, min_length=1)
+    keep_days: StrictInt | None = Field(default=None, ge=1)
+
+
+class GuiConfig(GuiSection):
+    rag: RagSettings | None = None
+    upload: UploadSettings | None = None
+    security: SecuritySettings | None = None
+    logging: LoggingSettings | None = None
+
+
+class GuiSettingsBody(GuiSection):
+    config: GuiConfig
+
+
+@router.get("/admin/settings/gui")
+async def get_gui_settings(request: Request):
+    require_admin(request)
+    cfg = get_state(request).config.raw()
+    # Only expose supported fields, never provider credentials or arbitrary raw fields.
+    sections = {"rag": RagSettings, "upload": UploadSettings,
+                "security": SecuritySettings, "logging": LoggingSettings}
+    return {"config": {
+        section: {key: copy.deepcopy(value) for key, value in (cfg.get(section) or {}).items()
+                  if key in model.model_fields}
+        for section, model in sections.items()
+    }}
+
+
+@router.put("/admin/settings/gui")
+async def update_gui_settings(request: Request, body: GuiSettingsBody):
+    require_admin(request)
+    state = get_state(request)
+    patch = body.config.model_dump(exclude_unset=True)
+    for section, values in patch.items():
+        if values is None or any(v is None for v in values.values()):
+            raise HTTPException(status_code=400, detail="GUI settings cannot be null")
+        for key in ("allowed_extensions", "archive_extensions"):
+            if key in values and any(not ext.startswith(".") or len(ext) < 2
+                                     or any(c in ext for c in "/\\ ") for ext in values[key]):
+                raise HTTPException(status_code=400, detail="Extensions must start with a dot and contain no path separators")
+    cfg = copy.deepcopy(state.config.raw())
+    for section, values in patch.items():
+        cfg.setdefault(section, {}).update(values)
+    rag = cfg.get("rag") or {}
+    for key, providers in (("embed_provider", "embeddings"), ("rerank_provider", "rerankers")):
+        if key in patch.get("rag", {}) and rag.get(key) and not any(
+            p.get("id") == rag[key] for p in cfg.get(providers, []) if isinstance(p, dict)
+        ):
+            raise HTTPException(status_code=400, detail=f"Unknown {key}")
+    # Serialize only the patch: ConfigManager preserves unrelated/unknown config and secrets.
+    try:
+        state.config.update_yaml(yaml.safe_dump(patch, allow_unicode=True, sort_keys=False))
+    except Exception as e:
+        raise HTTPException(status_code=400, detail=translate("config_write_failed", locale_from_request(request), error=e))
+    try:
+        state.reload()
+    except Exception as e:
+        raise HTTPException(status_code=500, detail=translate("reload_failed", locale_from_request(request), error=e))
+    return {"ok": True, "message": translate("config_saved", locale_from_request(request))}
+
+
 class SettingsBody(BaseModel):
     content: str
-    chunk_strategy: str | None = None
 
 
 @router.put("/admin/settings")
@@ -82,13 +177,6 @@ async def update_settings(request: Request, body: SettingsBody):
         raise HTTPException(status_code=400, detail=translate("yaml_invalid", locale_from_request(request), error=e))
     if not isinstance(parsed, dict):
         raise HTTPException(status_code=400, detail=translate("config_mapping", locale_from_request(request)))
-    if body.chunk_strategy is not None:
-        if body.chunk_strategy not in {"token", "paragraph", "heading", "heading_only"}:
-            raise HTTPException(status_code=400, detail="Invalid chunking strategy")
-        chunking = parsed.setdefault("chunking", {})
-        if not isinstance(chunking, dict):
-            raise HTTPException(status_code=400, detail="chunking must be a mapping")
-        chunking["strategy"] = body.chunk_strategy
     _restore_secrets(request, state, state.config.raw(), parsed)
     try:
         state.config.update_yaml(yaml.safe_dump(parsed, allow_unicode=True, sort_keys=False, default_flow_style=False))

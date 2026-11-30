@@ -15,6 +15,7 @@ import uuid
 from pathlib import Path
 from typing import Any
 
+from ..config import kb_chunking
 from ..providers.embedding import EmbeddingProvider
 from ..providers.vectorstore import BaseVectorStore
 from .chunking import chunk_text
@@ -191,8 +192,7 @@ class IngestService:
         # 文本提取可能耗时，放到线程池
         text = await asyncio.to_thread(extract_text, path)
 
-        rag_cfg = self.config.get("rag", {}) or {}
-        chunk_cfg = self.config.get("chunking", {}) or {}
+        chunk_cfg = kb_chunking({"knowledge_bases": self.config.get("knowledge_bases", [])}, kb)
         strategy = str(chunk_cfg.get("strategy", "token"))
         chunk_size = int(chunk_cfg.get("chunk_size", 800))
         overlap = int(chunk_cfg.get("chunk_overlap", 100))
