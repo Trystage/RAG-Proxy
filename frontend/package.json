@@ -5,7 +5,8 @@
   "description": "RAG Proxy 管理面板",
   "scripts": {
     "dev": "vite",
-    "build": "vite build"
+    "build": "vite build",
+    "check:i18n": "node scripts/check-i18n.mjs"
   },
   "dependencies": {
     "@element-plus/icons-vue": "^2.3.1",

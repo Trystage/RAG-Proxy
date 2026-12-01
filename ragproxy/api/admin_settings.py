@@ -137,11 +137,11 @@ async def update_gui_settings(request: Request, body: GuiSettingsBody):
     patch = body.config.model_dump(exclude_unset=True)
     for section, values in patch.items():
         if values is None or any(v is None for v in values.values()):
-            raise HTTPException(status_code=400, detail="GUI settings cannot be null")
+            raise HTTPException(status_code=400, detail=translate("settings_null", locale_from_request(request)))
         for key in ("allowed_extensions", "archive_extensions"):
             if key in values and any(not ext.startswith(".") or len(ext) < 2
                                      or any(c in ext for c in "/\\ ") for ext in values[key]):
-                raise HTTPException(status_code=400, detail="Extensions must start with a dot and contain no path separators")
+                raise HTTPException(status_code=400, detail=translate("extensions_invalid", locale_from_request(request)))
     cfg = copy.deepcopy(state.config.raw())
     for section, values in patch.items():
         cfg.setdefault(section, {}).update(values)
@@ -150,7 +150,7 @@ async def update_gui_settings(request: Request, body: GuiSettingsBody):
         if key in patch.get("rag", {}) and rag.get(key) and not any(
             p.get("id") == rag[key] for p in cfg.get(providers, []) if isinstance(p, dict)
         ):
-            raise HTTPException(status_code=400, detail=f"Unknown {key}")
+            raise HTTPException(status_code=400, detail=translate("settings_provider_unknown", locale_from_request(request), field=key))
     # Serialize only the patch: ConfigManager preserves unrelated/unknown config and secrets.
     try:
         state.config.update_yaml(yaml.safe_dump(patch, allow_unicode=True, sort_keys=False))

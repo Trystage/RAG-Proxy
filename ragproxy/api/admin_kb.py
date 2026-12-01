@@ -113,7 +113,7 @@ async def create_kb(request: Request, body: CreateKbBody):
         raise HTTPException(status_code=400, detail=translate("embedding_not_found", locale_from_request(request), provider=body.embed_provider))
     await list_kbs(request)  # Do not overwrite settings of a previously undiscovered remote KB.
     if any(k.get("name") == name for k in state.config.raw().get("knowledge_bases", []) if isinstance(k, dict)):
-        raise HTTPException(status_code=409, detail="Knowledge base already exists")
+        raise HTTPException(status_code=409, detail=translate("kb_exists", locale_from_request(request)))
     await state.vs.create_kb(name)
     state.ingest.kb_doc_dir(name)
     _set_kb_fields(request, state, name, {"embed_provider": body.embed_provider, "chunking": body.chunking.model_dump()})
@@ -129,7 +129,7 @@ async def set_kb_chunking(request: Request, name: str, body: ChunkingBody):
     await list_kbs(request)  # Discover vector-only KBs before checking existence.
     cfg = state.config.raw()
     if not any(isinstance(k, dict) and k.get("name") == name for k in cfg.get("knowledge_bases", [])):
-        raise HTTPException(status_code=404, detail="Knowledge base not found")
+        raise HTTPException(status_code=404, detail=translate("kb_not_found", locale_from_request(request)))
     chunking = body.model_dump()
     changed = kb_chunking(cfg, name) != chunking
     _set_kb_fields(request, state, name, {"chunking": chunking})

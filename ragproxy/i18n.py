@@ -202,6 +202,28 @@ for _locale, _values in _DISCOVERY_MESSAGES.items():
     _MESSAGES[_locale].update(zip(("discovery_unsupported", "discovery_url", "discovery_key_changed", "discovery_status", "discovery_failed"), _values))
 
 
+_KB_MESSAGES = {
+    "zh": ("知识库已存在", "知识库不存在"),
+    "en": ("Knowledge base already exists", "Knowledge base not found"),
+    "ru": ("База знаний уже существует", "База знаний не найдена"),
+    "es": ("La base de conocimiento ya existe", "Base de conocimiento no encontrada"),
+    "pt": ("A base de conhecimento já existe", "Base de conhecimento não encontrada"),
+}
+for _locale, _values in _KB_MESSAGES.items():
+    _MESSAGES[_locale].update(zip(("kb_exists", "kb_not_found"), _values))
+
+
+_SETTINGS_MESSAGES = {
+    "zh": ("设置项不能为空", "扩展名必须以点开头，且不能包含路径分隔符或空格", "指定的 Provider 不存在：{field}"),
+    "en": ("Settings cannot be null", "Extensions must start with a dot and contain no path separators or spaces", "Unknown provider for {field}"),
+    "ru": ("Настройки не могут быть пустыми", "Расширения должны начинаться с точки и не содержать разделителей пути или пробелов", "Неизвестный провайдер для {field}"),
+    "es": ("Los ajustes no pueden ser nulos", "Las extensiones deben empezar por un punto y no contener separadores de ruta ni espacios", "Proveedor desconocido para {field}"),
+    "pt": ("As configurações não podem ser nulas", "As extensões devem começar com um ponto e não conter separadores de caminho nem espaços", "Provedor desconhecido para {field}"),
+}
+for _locale, _values in _SETTINGS_MESSAGES.items():
+    _MESSAGES[_locale].update(zip(("settings_null", "extensions_invalid", "settings_provider_unknown"), _values))
+
+
 def translate(key: str, locale: str = "zh", **params: Any) -> str:
     locale = locale.split("-", 1)[0].lower()
     template = _MESSAGES.get(locale, _MESSAGES["zh"]).get(key) or _MESSAGES["zh"].get(key) or key

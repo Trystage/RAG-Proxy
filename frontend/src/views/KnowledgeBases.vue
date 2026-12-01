@@ -33,7 +33,7 @@
             <div class="card-header">
               <span>{{ t('kb.current', { name: currentKb || t('kb.pick') }) }}</span>
               <div v-if="currentKb" class="card-header-actions">
-                <el-select v-model="kbProviderSel" size="small" style="width: 170px" placeholder="Embedding Provider" @change="saveKbProvider">
+                <el-select v-model="kbProviderSel" size="small" style="width: 170px" :placeholder="t('kb.providerPlaceholder')" @change="saveKbProvider">
                   <el-option :label="t('kb.globalDefault')" value="" />
                   <el-option v-for="p in embedProviders" :key="p" :label="p" :value="p" />
                 </el-select>
